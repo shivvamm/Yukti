@@ -95,6 +95,21 @@ export const PANEL_CSS = `
 }
 .yk-close:hover { background: ${color.elevated}; color: ${color.ink}; border-color: ${color.hairline}; }
 
+/* header back button (history view) */
+.yk-back {
+  display: grid; place-items: center;
+  width: 28px; height: 28px;
+  margin-right: 2px;
+  border-radius: ${radius.md}px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: ${color.muted};
+  cursor: pointer;
+  font-size: 19px; line-height: 1;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.yk-back:hover { background: ${color.elevated}; color: ${color.ink}; border-color: ${color.hairline}; }
+
 /* header quick actions (Summarize / New) */
 .yk-action {
   height: 28px;
@@ -317,6 +332,60 @@ export const PANEL_CSS = `
   0%, 80%, 100% { opacity: 0.25; transform: scale(0.8); }
   40% { opacity: 1; transform: scale(1); }
 }
+
+/* ── Conversation history ────────────────────────────────────── */
+.yk-history {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 12px 16px;
+  background: ${color.surface};
+  display: flex; flex-direction: column; gap: 6px;
+}
+.yk-history::-webkit-scrollbar { width: 10px; }
+.yk-history::-webkit-scrollbar-track { background: transparent; }
+.yk-history::-webkit-scrollbar-thumb {
+  background: ${color.hairline};
+  border-radius: 99px;
+  border: 3px solid ${color.surface};
+}
+.yk-history::-webkit-scrollbar-thumb:hover { background: ${color.elevated}; }
+.yk-history-empty {
+  text-align: center; color: ${color.muted};
+  font-size: 12.5px; line-height: 1.6; font-style: italic;
+  padding: 36px 18px; margin: 0;
+}
+.yk-history-item {
+  display: flex; align-items: center; gap: 4px;
+  background: ${color.card};
+  border: 1px solid ${color.hairline};
+  border-radius: ${radius.md}px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.yk-history-item:hover { border-color: ${color.primaryDeep}; background: ${color.elevated}; }
+.yk-history-item.is-active { border-color: ${color.primaryDeep}; }
+.yk-history-open {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
+  padding: 10px 12px;
+  background: transparent; border: none; cursor: pointer; text-align: left;
+  font-family: ${font.sans};
+}
+.yk-history-title {
+  width: 100%;
+  color: ${color.ink}; font-size: 13px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.yk-history-time { color: ${color.mutedSoft}; font-size: 10.5px; font-family: ${font.mono}; }
+.yk-history-del {
+  flex-shrink: 0;
+  width: 26px; height: 26px; margin-right: 8px;
+  border-radius: ${radius.sm}px;
+  border: 1px solid transparent; background: transparent;
+  color: ${color.muted}; cursor: pointer;
+  font-size: 16px; line-height: 1;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.yk-history-del:hover { background: ${color.errorSurface}; color: ${color.error}; border-color: ${color.errorBorder}; }
 
 /* ── Composer ────────────────────────────────────────────────── */
 .yk-composer {

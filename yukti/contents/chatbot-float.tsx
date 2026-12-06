@@ -1,10 +1,21 @@
 import type { PlasmoCSConfig } from "plasmo"
-import { useEffect, useRef, useState, type MouseEvent } from "react"
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react"
 import RobotIcon from "~components/RobotIcon"
 import { ensureFonts } from "~theme"
 import ChatPanel from "./chat-panel/ChatPanel"
 import { PANEL_CSS } from "./chat-panel/styles"
 import type { ChatMessage, ChatSource } from "./chat-panel/types"
+import {
+  deleteConversation,
+  deriveTitle,
+  loadConversations,
+  newConversationId,
+  readActiveId,
+  saveConversation,
+  summarize,
+  writeActiveId,
+  type ConversationSummary,
+} from "./chat-panel/history"
 
 export const config: PlasmoCSConfig = {
   matches: ["<all_urls>"],
@@ -13,10 +24,10 @@ export const config: PlasmoCSConfig = {
 
 const BUBBLE_SIZE = 60
 
-// Per-tab + per-origin conversation persistence. sessionStorage survives a
-// reload within the same tab but is isolated to this origin and cleared when
-// the tab closes — a good fit for "remember the thread while I'm here".
-const STORE_KEY = "yukti.chat.v1"
+// Conversation history is persisted to chrome.storage.local (see
+// chat-panel/history.ts), so threads survive reloads, new tabs, and browser
+// restarts. Only the *active* conversation id is kept per-tab in
+// sessionStorage, so two open tabs don't clobber each other's thread.
 
 const WELCOME_MESSAGE: ChatMessage = {
   id: "welcome",
@@ -109,6 +120,9 @@ const FloatingChatbot = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE])
   const [isLoading, setIsLoading] = useState(false)
   const [hidden, setHidden] = useState(false)
+  const [view, setView] = useState<"chat" | "history">("chat")
+  const [conversations, setConversations] = useState<ConversationSummary[]>([])
+  const [activeId, setActiveId] = useState("")
 
   // Hide Yukti entirely on user-disabled sites and in incognito windows.
   useEffect(() => {
@@ -187,27 +201,80 @@ const FloatingChatbot = () => {
     return () => window.removeEventListener("mousedown", onDocDown, true)
   }, [isOpen])
 
-  // ── persistence ──────────────────────────────────────────────────
-  // Restore the thread for this tab/origin on mount; persist on every change.
+  // ── conversation history ─────────────────────────────────────────
+  // Threads live in chrome.storage.local so they outlive the tab. Writes are
+  // debounced (streaming rewrites `messages` many times a second) and flushed
+  // on unmount. Refs mirror state for use inside async callbacks/timers.
+  const activeIdRef = useRef("")
+  const messagesRef = useRef<ChatMessage[]>(messages)
+  messagesRef.current = messages
+  const createdAtRef = useRef(0)
+  const saveTimer = useRef<number | null>(null)
+
+  const persistActive = useCallback(async () => {
+    const id = activeIdRef.current
+    if (!id) return
+    const real = messagesRef.current.filter((m) => m.id !== "welcome")
+    if (real.length === 0) return // never store an empty thread
+    const now = Date.now()
+    if (!createdAtRef.current) createdAtRef.current = now
+    const title = deriveTitle(real)
+    await saveConversation({
+      id,
+      title,
+      createdAt: createdAtRef.current,
+      updatedAt: now,
+      messages: real,
+    })
+    setConversations((prev) => [
+      { id, title, createdAt: createdAtRef.current, updatedAt: now },
+      ...prev.filter((c) => c.id !== id),
+    ])
+  }, [])
+
+  // Restore this tab's thread on mount, or start a fresh one.
   useEffect(() => {
-    try {
-      const saved = sessionStorage.getItem(STORE_KEY)
-      if (saved) {
-        const parsed = JSON.parse(saved) as ChatMessage[]
-        if (Array.isArray(parsed) && parsed.length) setMessages(parsed)
+    let cancelled = false
+    void (async () => {
+      const list = await loadConversations()
+      if (cancelled) return
+      setConversations(summarize(list))
+      const found = list.find((c) => c.id === readActiveId())
+      if (found) {
+        activeIdRef.current = found.id
+        createdAtRef.current = found.createdAt
+        setActiveId(found.id)
+        setMessages([WELCOME_MESSAGE, ...found.messages])
+      } else {
+        const id = newConversationId()
+        activeIdRef.current = id
+        createdAtRef.current = Date.now()
+        setActiveId(id)
+        writeActiveId(id)
       }
-    } catch {
-      // Corrupt/blocked storage — start fresh.
+    })()
+    return () => {
+      cancelled = true
     }
   }, [])
 
+  // Debounced save of the active thread.
   useEffect(() => {
-    try {
-      sessionStorage.setItem(STORE_KEY, JSON.stringify(messages))
-    } catch {
-      // Quota or privacy mode — persistence is best-effort.
-    }
-  }, [messages])
+    if (!activeId) return
+    if (saveTimer.current) window.clearTimeout(saveTimer.current)
+    saveTimer.current = window.setTimeout(() => {
+      void persistActive()
+    }, 600)
+  }, [messages, activeId, persistActive])
+
+  // Flush any pending save when the panel tears down.
+  useEffect(
+    () => () => {
+      if (saveTimer.current) window.clearTimeout(saveTimer.current)
+      void persistActive()
+    },
+    [persistActive],
+  )
 
   // ── history derivation ───────────────────────────────────────────
   const historyFrom = (msgs: ChatMessage[]) =>
@@ -378,15 +445,59 @@ const FloatingChatbot = () => {
     setIsLoading(false)
   }
 
-  // Clear the thread back to the welcome state.
-  const onClear = () => {
+  // Start a fresh thread — the current one is kept in history.
+  const onNew = () => {
     if (isLoading) return
+    void persistActive()
+    const id = newConversationId()
+    activeIdRef.current = id
+    createdAtRef.current = Date.now()
+    setActiveId(id)
+    writeActiveId(id)
     setMessages([WELCOME_MESSAGE])
-    try {
-      sessionStorage.removeItem(STORE_KEY)
-    } catch {
-      // ignore
+    setView("chat")
+  }
+
+  // Load a saved conversation back into the panel.
+  const onSelectConversation = async (id: string) => {
+    if (isLoading) return
+    await persistActive()
+    const found = (await loadConversations()).find((c) => c.id === id)
+    if (!found) return
+    activeIdRef.current = id
+    createdAtRef.current = found.createdAt
+    setActiveId(id)
+    writeActiveId(id)
+    setMessages([WELCOME_MESSAGE, ...found.messages])
+    setView("chat")
+  }
+
+  // Drop a conversation from history; if it was open, start a fresh thread.
+  const onDeleteConversation = async (id: string) => {
+    await deleteConversation(id)
+    setConversations((prev) => prev.filter((c) => c.id !== id))
+    if (id === activeIdRef.current) {
+      const nid = newConversationId()
+      activeIdRef.current = nid
+      createdAtRef.current = Date.now()
+      setActiveId(nid)
+      writeActiveId(nid)
+      setMessages([WELCOME_MESSAGE])
     }
+  }
+
+  // Toggle the history list, refreshing it from storage when opening.
+  const onToggleHistory = () => {
+    if (view === "history") {
+      setView("chat")
+      return
+    }
+    if (isLoading) return
+    void (async () => {
+      await persistActive()
+      setConversations(summarize(await loadConversations()))
+      setView("history")
+    })()
   }
 
   // ── external triggers ────────────────────────────────────────────
@@ -401,6 +512,7 @@ const FloatingChatbot = () => {
         setIsOpen(true)
       } else if (msg?.type === "YK_ASK" && msg.text) {
         setIsOpen(true)
+        setView("chat")
         onSendRef.current(msg.text)
       }
     }
@@ -436,9 +548,15 @@ const FloatingChatbot = () => {
         <ChatPanel
           messages={messages}
           isLoading={isLoading}
+          view={view}
+          conversations={conversations}
+          activeId={activeId}
           onSend={onSend}
           onRegenerate={onRegenerate}
-          onClear={onClear}
+          onNew={onNew}
+          onToggleHistory={onToggleHistory}
+          onSelectConversation={onSelectConversation}
+          onDeleteConversation={onDeleteConversation}
           onSummarize={() =>
             onSend("Summarize this page in a few concise bullet points.")
           }
