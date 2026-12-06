@@ -108,7 +108,7 @@ function IndexPopup() {
     const next: { [key: string]: boolean } = {}
     SETTINGS.forEach((s) => (next[s.key] = result[s.key] || false))
     setDisabled(next)
-    setServerUrl(result.serverUrl || "http://localhost:8000")
+    setServerUrl(result.serverUrl || "https://yukti-sfxl.onrender.com")
     setIndexingPaused(result.indexingPaused || false)
     setDisabledSites(result.disabledSites || [])
     setTrackingEnabled(result.trackingEnabled || false)
@@ -402,7 +402,7 @@ function IndexPopup() {
               className="yk-p-input"
               type="url"
               value={serverUrl}
-              placeholder="http://localhost:8000"
+              placeholder="https://yukti-sfxl.onrender.com"
               onChange={(e) => setServerUrl(e.target.value)}
               onBlur={() => {
                 const url = serverUrl.replace(/\/+$/, "")

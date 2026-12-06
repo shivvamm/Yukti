@@ -1,7 +1,7 @@
 {
   "name": "yukti",
   "displayName": "Yukti",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Privacy-first AI assistant that learns from your browsing behavior to provide intelligent suggestions",
   "author": "shivam",
   "scripts": {
