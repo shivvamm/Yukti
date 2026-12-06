@@ -4,6 +4,11 @@ We use Pinecone's hosted inference: upsert raw text + metadata, query by
 text. Pinecone embeds server-side via the model configured at
 index-creation time. No embedding round-trip lives in our code.
 
+The index is a *document* index (schema-based), so all reads and writes go
+through the Documents API (`index.documents.*`). The legacy Records API
+(`upsert_records` / `search`) rejects document indexes with
+"reads must go through the documents API".
+
 Rate-limit handling: upserts retry with exponential backoff (tenacity).
 If all retries exhaust, the records are buffered in memory and drained
 on the next successful upsert call. Nothing surfaces to the user.
@@ -15,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from pinecone import Pinecone, RateLimitError
+from pinecone import Pinecone, RateLimitError, TextQuery
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _pinecone: Pinecone | None = None
 _index = None
+_text_field: str | None = None
 
 _pending_buffer: deque[list[dict]] = deque()
 _buffer_lock = threading.Lock()
@@ -38,9 +44,10 @@ _buffer_lock = threading.Lock()
 
 def _reset_for_tests() -> None:
     """Hook for tests: drop the module-level Pinecone client + index handle."""
-    global _pinecone, _index
+    global _pinecone, _index, _text_field
     _pinecone = None
     _index = None
+    _text_field = None
 
 
 def _client() -> Pinecone:
@@ -55,6 +62,29 @@ def _index_handle():
     if _index is None:
         _index = _client().Index(settings.pinecone_index_name)
     return _index
+
+
+def _text_field_name() -> str:
+    """Name of the index field Pinecone embeds (from the index schema).
+
+    Read once from the control plane and cached. The name is whatever the
+    index was created with (e.g. ``values_text``); we look for the schema
+    field carrying the embedding config. Falls back to ``values_text`` if
+    the schema cannot be read.
+    """
+    global _text_field
+    if _text_field is None:
+        field = None
+        try:
+            schema = _client().indexes.describe(settings.pinecone_index_name).schema
+            for name, spec in (schema.fields or {}).items():
+                if getattr(spec, "embed", None) or getattr(spec, "model", None):
+                    field = name
+                    break
+        except Exception as e:  # noqa: BLE001 — best-effort; fall back below
+            logger.warning(f"Pinecone: could not read index schema ({e}); assuming 'values_text'")
+        _text_field = field or "values_text"
+    return _text_field
 
 
 def ensure_index() -> None:
@@ -81,9 +111,9 @@ def ensure_index() -> None:
     reraise=True,
 )
 def _upsert_batch(payload: list[dict]) -> None:
-    _index_handle().upsert_records(
+    _index_handle().documents.upsert(
         namespace=settings.pinecone_namespace,
-        records=payload,
+        documents=payload,
     )
 
 
@@ -113,7 +143,7 @@ def upsert_texts(records: Iterable[FormattedRecord], user_id: str) -> dict[str, 
         return {"indexed": 0}
 
     payload = [
-        {"_id": r.id, "values_text": r.values_text, "user_id": user_id, **r.metadata}
+        {"_id": r.id, _text_field_name(): r.values_text, "user_id": user_id, **r.metadata}
         for r in records_list
     ]
 
@@ -132,29 +162,46 @@ def upsert_texts(records: Iterable[FormattedRecord], user_id: str) -> dict[str, 
 
 
 def forget(user_id: str) -> dict[str, Any]:
-    """Delete every vector belonging to a user (right-to-be-forgotten).
+    """Delete every document belonging to a user (right-to-be-forgotten).
 
     Deletes by metadata filter on `user_id` within the shared namespace.
-
-    NOTE: metadata-filtered delete is supported on pod-based indexes. On
-    serverless indexes Pinecone does not support filtered delete; if this
-    index is serverless, the proper fix is a per-user namespace scheme
-    (namespace=user_id) so a whole-namespace delete can be used instead.
-    We surface any such error to the caller rather than failing silently.
+    The Documents API supports filtered delete, so this works on a
+    schema-based (document) index.
     """
-    _index_handle().delete(
-        filter={"user_id": {"$eq": user_id}},
+    _index_handle().documents.delete(
         namespace=settings.pinecone_namespace,
+        filter={"user_id": {"$eq": user_id}},
     )
     return {"deleted": True}
 
 
-def delete_ids(ids: list[str]) -> dict[str, Any]:
-    """Delete specific vectors by id. Delete-by-id is serverless-safe."""
+def delete_ids(ids: list[str], user_id: str) -> dict[str, Any]:
+    """Delete specific documents by id — but only those owned by ``user_id``.
+
+    The Documents API rejects ``ids`` and ``filter`` in the same call, so
+    ownership is verified with a fetch first; ids that belong to another
+    user are left untouched.
+    """
     if not ids:
         return {"deleted": 0}
-    _index_handle().delete(ids=ids, namespace=settings.pinecone_namespace)
-    return {"deleted": len(ids)}
+
+    fetched = _index_handle().documents.fetch(
+        namespace=settings.pinecone_namespace,
+        ids=list(ids),
+    )
+    owned = [
+        doc_id
+        for doc_id, doc in fetched.documents.items()
+        if doc.get("user_id") == user_id
+    ]
+    if not owned:
+        return {"deleted": 0}
+
+    _index_handle().documents.delete(
+        namespace=settings.pinecone_namespace,
+        ids=owned,
+    )
+    return {"deleted": len(owned)}
 
 
 @dataclass(frozen=True)
@@ -176,29 +223,26 @@ def query(
     The user_id filter is mandatory — without it, the result set would
     include other users' vectors that share the same namespace.
     """
+    text_field = _text_field_name()
     metadata_filter: dict[str, Any] = {"user_id": {"$eq": user_id}}
     if time_range is not None:
         lo, hi = time_range
         metadata_filter["timestamp"] = {"$gte": lo, "$lte": hi}
-    response = _index_handle().search(
+    response = _index_handle().documents.search(
         namespace=settings.pinecone_namespace,
-        inputs={"text": text},
+        score_by=[TextQuery(query=text, fields=[text_field])],
         top_k=top_k,
+        include_fields=["*"],
         filter=metadata_filter,
-        fields=["values_text", "user_id", "url", "tab_title", "timestamp", "type",
-                "element_text", "element_type", "input_name", "input_value"],
     )
-    # Pinecone v9 returns a typed response object; coerce to dict for uniform parsing
-    response_dict = response if isinstance(response, dict) else response.to_dict()
-    hits_raw = response_dict.get("result", {}).get("hits", [])
-    return [
-        QueryHit(
-            # Pinecone SDK has used both `_id`/`_score` (older) and `id_`/`score_`
-            # (v9+). Read whichever is present.
-            id=h.get("_id") or h.get("id_") or "",
-            score=float(h.get("_score") or h.get("score_") or 0.0),
-            values_text=h["fields"].get("values_text", ""),
-            metadata={k: v for k, v in h["fields"].items() if k != "values_text"},
-        )
-        for h in hits_raw
-    ]
+    hits = []
+    for match in response.matches:
+        doc = match.to_dict()
+        hits.append(QueryHit(
+            id=str(doc.get("_id", "")),
+            score=float(doc.get("_score") or 0.0),
+            values_text=doc.get(text_field, ""),
+            metadata={k: v for k, v in doc.items()
+                      if k not in ("_id", "_score", text_field)},
+        ))
+    return hits

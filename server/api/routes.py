@@ -37,50 +37,52 @@ def _sse(obj: dict) -> str:
     return f"data: {json.dumps(obj)}\n\n"
 
 
-# ── Global daily budget ─────────────────────────────────────────────
-# Resets at midnight UTC. In-memory — resets on server restart too.
+# ── Per-user daily budget ───────────────────────────────────────────
+# Keyed by user_id so one caller can't exhaust everyone else's allowance.
+# Resets at midnight UTC. In-memory — resets on server restart too, and is
+# not shared across worker processes.
 
 class _DailyBudget:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._chat_count = 0
-        self._index_count = 0
+        self._chats: dict[str, int] = {}
+        self._indexes: dict[str, int] = {}
         self._date = datetime.now(timezone.utc).date()
 
     def _maybe_reset(self) -> None:
         today = datetime.now(timezone.utc).date()
         if today != self._date:
-            self._chat_count = 0
-            self._index_count = 0
+            self._chats.clear()
+            self._indexes.clear()
             self._date = today
 
-    def try_chat(self) -> bool:
+    def try_chat(self, user_id: str) -> bool:
         with self._lock:
             self._maybe_reset()
-            if self._chat_count >= settings.daily_chat_limit:
+            used = self._chats.get(user_id, 0)
+            if used >= settings.daily_chat_limit:
                 return False
-            self._chat_count += 1
+            self._chats[user_id] = used + 1
             return True
 
-    def try_index(self) -> bool:
+    def try_index(self, user_id: str) -> bool:
         with self._lock:
             self._maybe_reset()
-            if self._index_count >= settings.daily_index_limit:
+            used = self._indexes.get(user_id, 0)
+            if used >= settings.daily_index_limit:
                 return False
-            self._index_count += 1
+            self._indexes[user_id] = used + 1
             return True
 
-    @property
-    def chat_remaining(self) -> int:
+    def chat_remaining(self, user_id: str) -> int:
         with self._lock:
             self._maybe_reset()
-            return max(0, settings.daily_chat_limit - self._chat_count)
+            return max(0, settings.daily_chat_limit - self._chats.get(user_id, 0))
 
-    @property
-    def index_remaining(self) -> int:
+    def index_remaining(self, user_id: str) -> int:
         with self._lock:
             self._maybe_reset()
-            return max(0, settings.daily_index_limit - self._index_count)
+            return max(0, settings.daily_index_limit - self._indexes.get(user_id, 0))
 
 
 _budget = _DailyBudget()
@@ -183,14 +185,20 @@ async def health_check() -> HealthResponse:
 
 
 @router.get("/health/budget")
-async def budget_status():
-    """Check remaining daily budget. Useful for monitoring."""
-    return {
-        "chat_remaining": _budget.chat_remaining,
+async def budget_status(user_id: str = ""):
+    """Check remaining daily budget. Pass ?user_id= for that user's counters."""
+    common = {
         "chat_limit": settings.daily_chat_limit,
-        "index_remaining": _budget.index_remaining,
         "index_limit": settings.daily_index_limit,
         "resets_in_seconds": _seconds_until_midnight_utc(),
+    }
+    if not user_id:
+        return {"scope": "per-user", **common}
+    return {
+        "user_id": user_id,
+        "chat_remaining": _budget.chat_remaining(user_id),
+        "index_remaining": _budget.index_remaining(user_id),
+        **common,
     }
 
 
@@ -198,7 +206,7 @@ async def budget_status():
 @limiter.limit("30/minute")
 async def index_interactions(request: Request, body: IndexRequest) -> IndexResponse:
     """Vectorize and upsert interactions into Pinecone."""
-    if not _budget.try_index():
+    if not _budget.try_index(body.user_id):
         return IndexResponse(
             success=False, indexed=0, skipped=0,
             error=f"Daily index limit reached ({settings.daily_index_limit}). Resets at midnight UTC.",
@@ -237,7 +245,7 @@ async def index_interactions(request: Request, body: IndexRequest) -> IndexRespo
 @limiter.limit("10/minute")
 async def chat(request: Request, body: ChatRequest) -> ChatResponse:
     """Answer a question grounded in current page DOM + RAG retrieval."""
-    if not _budget.try_chat():
+    if not _budget.try_chat(body.user_id):
         secs = _seconds_until_midnight_utc()
         return ChatResponse(
             success=False, answer=None, sources=[],
@@ -308,7 +316,7 @@ async def chat_stream(request: Request, body: ChatRequest):
       {"done": true}          end of stream
       {"error": "..."}        terminal error / rate-limit (with retry_after)
     """
-    if not _budget.try_chat():
+    if not _budget.try_chat(body.user_id):
         secs = _seconds_until_midnight_utc()
 
         async def limited():
@@ -364,7 +372,7 @@ async def forget_item(request: Request, body: ForgetItemRequest) -> ForgetRespon
         if record is None:
             # Never indexed (e.g. a scroll) — nothing to delete.
             return ForgetResponse(success=True)
-        pinecone_client.delete_ids([record.id])
+        pinecone_client.delete_ids([record.id], user_id=body.user_id)
         return ForgetResponse(success=True)
     except Exception as e:  # noqa: BLE001
         RequestLogger.log_error("/api/forget-item", e)

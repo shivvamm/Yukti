@@ -18,8 +18,9 @@ def _click():
 def test_forget_item_deletes_reconstructed_id(monkeypatch):
     captured = {}
 
-    def fake_delete_ids(ids):
+    def fake_delete_ids(ids, user_id=None):
         captured["ids"] = ids
+        captured["user_id"] = user_id
 
     monkeypatch.setattr(routes.pinecone_client, "delete_ids", fake_delete_ids)
 
@@ -31,12 +32,14 @@ def test_forget_item_deletes_reconstructed_id(monkeypatch):
     # Must delete the SAME id the formatter would have indexed.
     expected_id = format_interaction(_click()).id
     assert captured["ids"] == [expected_id]
+    # Deletion must be scoped to the requesting user.
+    assert captured["user_id"] == "u1"
 
 
 def test_forget_item_noops_on_unindexable(monkeypatch):
     called = {"n": 0}
     monkeypatch.setattr(routes.pinecone_client, "delete_ids",
-                        lambda ids: called.__setitem__("n", called["n"] + 1))
+                        lambda ids, user_id=None: called.__setitem__("n", called["n"] + 1))
     client = TestClient(app)
     # A scroll is skipped by the formatter (returns None) → nothing to delete.
     resp = client.post("/api/forget-item",

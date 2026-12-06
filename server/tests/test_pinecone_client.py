@@ -7,37 +7,105 @@ from rag import pinecone_client as pc
 from rag.formatter import FormattedRecord
 
 
-class FakeIndex:
+class FakeDocument:
+    def __init__(self, data):
+        self._data = data
+
+    def to_dict(self):
+        return dict(self._data)
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+
+class FakeSearchResponse:
+    def __init__(self, matches):
+        self.matches = matches
+
+
+class FakeFetchResponse:
+    def __init__(self, documents):
+        self.documents = documents
+
+
+class FakeDocuments:
+    """Mirrors pinecone v10 `index.documents` (Documents API)."""
+
     def __init__(self):
         self.upserts: list = []
         self.queries: list = []
-        self.fake_query_result = {
-            "result": {
-                "hits": [
-                    {
-                        "_id": "id1",
-                        "_score": 0.92,
-                        "fields": {
-                            "values_text": "Visited Hacker News at news.ycombinator.com (Sun Jun 7 2026, 12:00)",
-                            "url": "https://news.ycombinator.com/",
-                            "tab_title": "Hacker News",
-                            "timestamp": 1717764493000,
-                            "type": "navigation",
-                        },
-                    },
-                ]
-            }
-        }
+        self.deletes: list = []
+        self.fetches: list = []
+        self.fetched: dict = {}
+        self.search_matches = [
+            FakeDocument({
+                "_id": "id1",
+                "_score": 0.92,
+                "values_text": "Visited Hacker News at news.ycombinator.com (Sun Jun 7 2026, 12:00)",
+                "url": "https://news.ycombinator.com/",
+                "tab_title": "Hacker News",
+                "timestamp": 1717764493000,
+                "type": "navigation",
+                "user_id": "user-xyz",
+            }),
+        ]
 
-    def upsert_records(self, *, namespace, records, timeout=None):
-        self.upserts.append((namespace, list(records)))
+    def upsert(self, *, namespace, documents, timeout=None):
+        self.upserts.append((namespace, list(documents)))
 
-    def search(self, *, namespace, inputs=None, top_k=None, fields=None, filter=None, **_kwargs):
-        # Mirror the v9 SDK shape: capture a synthetic query payload that the
-        # production wrapper used to construct. The tests assert against this.
-        query = {"inputs": inputs, "top_k": top_k, "filter": filter}
-        self.queries.append((namespace, query, fields))
-        return self.fake_query_result
+    def search(self, *, namespace, score_by, top_k, include_fields=None, filter=None, **_kwargs):
+        self.queries.append({
+            "namespace": namespace,
+            "score_by": score_by,
+            "top_k": top_k,
+            "include_fields": include_fields,
+            "filter": filter,
+        })
+        return FakeSearchResponse(self.search_matches)
+
+    def fetch(self, *, namespace, ids, timeout=None):
+        self.fetches.append({"namespace": namespace, "ids": list(ids)})
+        return FakeFetchResponse({i: self.fetched[i] for i in ids if i in self.fetched})
+
+    def delete(self, *, namespace, ids=None, filter=None, delete_all=False):
+        self.deletes.append({"namespace": namespace, "ids": ids, "filter": filter})
+
+
+class FakeIndex:
+    def __init__(self):
+        self.documents = FakeDocuments()
+
+
+class FakeSchemaField:
+    """A schema field; ``embed`` marks the field Pinecone embeds."""
+
+    def __init__(self, embed=None, model=None):
+        self.embed = embed
+        self.model = model
+
+
+class FakeSchema:
+    def __init__(self, fields):
+        self.fields = fields
+
+
+class FakeIndexDescription:
+    def __init__(self, fields):
+        self.schema = FakeSchema(fields)
+
+
+class FakeIndexes:
+    """Mirrors the control-plane ``pc.indexes`` resource."""
+
+    def __init__(self):
+        self.described: list = []
+
+    def describe(self, name):
+        self.described.append(name)
+        return FakeIndexDescription({
+            "values_text": FakeSchemaField(embed={"model": "multilingual-e5-large"}),
+            "url": FakeSchemaField(),
+        })
 
 
 class FakePinecone:
@@ -46,6 +114,7 @@ class FakePinecone:
         self.created_indexes: list = []
         self._index = FakeIndex()
         self._existing_indexes: list[str] = []
+        self.indexes = FakeIndexes()
 
     def has_index(self, name):
         return name in self._existing_indexes
@@ -93,7 +162,7 @@ def test_upsert_texts_stamps_user_id_into_each_record(reset_module):
     ]
     result = pc.upsert_texts(records, user_id="user-xyz")
     assert result == {"indexed": 2}
-    upserted_ns, upserted_records = reset_module._index.upserts[0]
+    upserted_ns, upserted_records = reset_module._index.documents.upserts[0]
     from config.settings import settings as _settings
     assert upserted_ns == _settings.pinecone_namespace
     # Every record must carry user_id in its metadata for filtered queries
@@ -107,7 +176,7 @@ def test_upsert_texts_stamps_user_id_into_each_record(reset_module):
 def test_upsert_empty_records_is_noop(reset_module):
     result = pc.upsert_texts([], user_id="anyone")
     assert result == {"indexed": 0}
-    assert reset_module._index.upserts == []
+    assert reset_module._index.documents.upserts == []
 
 
 def test_query_filters_by_user_id(reset_module):
@@ -118,8 +187,32 @@ def test_query_filters_by_user_id(reset_module):
     assert hits[0].score == 0.92
     assert hits[0].values_text.startswith("Visited Hacker News")
     assert hits[0].metadata["url"] == "https://news.ycombinator.com/"
-    _, query_payload, fields = reset_module._index.queries[0]
-    assert query_payload["inputs"]["text"] == "what was the news site?"
+    query_payload = reset_module._index.documents.queries[0]
+    assert query_payload["namespace"] == "yukti"
+    # The text query must search the embedded field, using the schema's field name
+    (text_clause,) = query_payload["score_by"]
+    assert text_clause.query == "what was the news site?"
+    assert text_clause.fields == ["values_text"]
     # The user_id filter must be present — otherwise other users' vectors leak in
     assert query_payload["filter"] == {"user_id": {"$eq": "user-xyz"}}
     assert query_payload["top_k"] == 5
+
+
+def test_delete_ids_only_removes_owned_documents(reset_module):
+    docs = reset_module._index.documents
+    docs.fetched = {
+        "mine": FakeDocument({"_id": "mine", "user_id": "user-xyz"}),
+        "theirs": FakeDocument({"_id": "theirs", "user_id": "user-abc"}),
+    }
+    result = pc.delete_ids(["mine", "theirs"], user_id="user-xyz")
+    # Only the id owned by the caller is deleted — not the other user's.
+    assert result == {"deleted": 1}
+    assert docs.deletes[0]["ids"] == ["mine"]
+
+
+def test_delete_ids_noop_when_none_owned(reset_module):
+    docs = reset_module._index.documents
+    docs.fetched = {"theirs": FakeDocument({"_id": "theirs", "user_id": "user-abc"})}
+    result = pc.delete_ids(["theirs"], user_id="user-xyz")
+    assert result == {"deleted": 0}
+    assert docs.deletes == []

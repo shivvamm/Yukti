@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     mistral_api_key: str = ""
 
     # Chat model (used by the single chat role in the LLM factory)
-    chat_model: str = "gemini-2.5-pro"
+    chat_model: str = "gemini-3.8-flash"
 
     # Pinecone (RAG vector store with integrated embeddings)
     pinecone_api_key:     str = ""
@@ -36,12 +36,12 @@ class Settings(BaseSettings):
     # Server Configuration
     host: str = "0.0.0.0"
     port: int = 8000
-    debug: bool = True
+    debug: bool = False
 
     # CORS Settings (comma-separated string)
     allowed_origins: str = "*"
 
-    # Daily usage caps (global across all users, resets at midnight UTC)
+    # Daily usage caps (per user, resets at midnight UTC)
     daily_chat_limit: int = 200
     daily_index_limit: int = 1000
 
